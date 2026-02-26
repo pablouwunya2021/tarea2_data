@@ -1,0 +1,572 @@
+---
+title: "Tarea 2 – SVD: Singular Value Decomposition"
+subtitle: "CC3074 – Minería de Datos | Universidad del Valle de Guatemala"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 5
+)
+```
+
+```{r librerias}
+# Instalar paquetes si no están disponibles
+paquetes <- c("irlba", "ggplot2", "dplyr", "tidyr", "reshape2",
+              "scales", "knitr", "kableExtra", "Matrix", "gridExtra")
+nuevos   <- paquetes[!paquetes %in% installed.packages()[, "Package"]]
+if (length(nuevos)) install.packages(nuevos, repos = "https://cran.r-project.org")
+
+library(irlba)        # SVD truncado eficiente
+library(ggplot2)      # visualizaciones
+library(dplyr)        # manipulación de datos
+library(tidyr)        # reshape
+library(reshape2)     # melt para heatmaps
+library(scales)       # formateo de ejes
+library(knitr)        # tablas
+library(kableExtra)   # estilo de tablas
+library(Matrix)       # matrices dispersas
+library(gridExtra)    # múltiples gráficos
+```
+
+---
+
+# Dataset: MovieLens 100k
+
+## Descripción
+
+El dataset **MovieLens 100k** fue recopilado por GroupLens Research y contiene
+**100,000 calificaciones** de **943 usuarios** sobre **1,682 películas**.
+Cada calificación es un entero entre 1 y 5.
+Es uno de los benchmarks más utilizados para evaluar sistemas de recomendación.
+
+## Carga de datos
+
+> Los archivos `ratings.csv`, `movies.csv` y `users.csv` deben estar en la misma
+> carpeta que este `.Rmd`.
+
+```{r carga_datos}
+# ratings: user_id | item_id | rating | timestamp
+ratings <- read.csv("ratings.csv")
+
+# movies: item_id | title | date | imdb_url | 19 flags de género
+movies  <- read.csv("movies.csv")
+
+# users: user_id | age | gender | occupation | zip
+users   <- read.csv("users.csv")
+# Forzar tipos enteros para evitar errores en left_join
+ratings$user_id <- as.integer(ratings$user_id)
+ratings$item_id <- as.integer(ratings$item_id)
+movies$item_id  <- as.integer(movies$item_id)
+users$user_id   <- as.integer(users$user_id)
+```
+
+## Exploración inicial
+
+```{r exploracion}
+cat("Filas en ratings:", nrow(ratings), "\n")
+cat("Usuarios únicos:", n_distinct(ratings$user_id), "\n")
+cat("Películas únicas:", n_distinct(ratings$item_id), "\n")
+cat("Rango de calificaciones:", min(ratings$rating), "–", max(ratings$rating), "\n")
+
+densidad <- nrow(ratings) / (943 * 1682)
+cat(sprintf("Densidad de la matriz: %.2f%%\n", densidad * 100))
+```
+
+```{r tabla_resumen}
+resumen <- ratings %>%
+  summarise(
+    Total_Ratings = n(),
+    Media         = round(mean(rating), 3),
+    Mediana       = median(rating),
+    SD            = round(sd(rating), 3),
+    Min           = min(rating),
+    Max           = max(rating)
+  )
+
+kable(resumen, caption = "Tabla 1. Estadísticas descriptivas del dataset de ratings") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"), full_width = FALSE)
+```
+
+```{r dist_ratings, fig.cap="Figura 1. Distribución de calificaciones en MovieLens 100k"}
+ggplot(ratings, aes(x = factor(rating))) +
+  geom_bar(fill = "#2E86AB", color = "white", width = 0.6) +
+  geom_text(stat = "count", aes(label = comma(after_stat(count))),
+            vjust = -0.5, size = 3.5) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title    = "Distribución de Calificaciones – MovieLens 100k",
+    subtitle = "100,000 ratings del 1 al 5",
+    x        = "Calificación",
+    y        = "Frecuencia"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+```{r ratings_por_usuario, fig.cap="Figura 2. Distribución de ratings por usuario y por película"}
+p1 <- ratings %>%
+  count(user_id) %>%
+  ggplot(aes(x = n)) +
+  geom_histogram(bins = 40, fill = "#E84855", color = "white") +
+  labs(title = "Ratings por usuario", x = "Cantidad de ratings", y = "Usuarios") +
+  theme_minimal()
+
+p2 <- ratings %>%
+  count(item_id) %>%
+  ggplot(aes(x = n)) +
+  geom_histogram(bins = 40, fill = "#3BB273", color = "white") +
+  labs(title = "Ratings por película", x = "Cantidad de ratings", y = "Películas") +
+  theme_minimal()
+
+grid.arrange(p1, p2, ncol = 2)
+```
+
+---
+
+# Construcción de la Matriz Usuario-Película
+
+```{r matriz_usuario_pelicula}
+# Construir matriz dispersa (sparse) 943 x 1682
+rating_matrix <- sparseMatrix(
+  i    = ratings$user_id,
+  j    = ratings$item_id,
+  x    = ratings$rating,
+  dims = c(943, 1682)
+)
+
+cat("Dimensiones de la matriz:", dim(rating_matrix), "\n")
+cat(sprintf("Valores no-cero: %d (%.2f%% de densidad)\n",
+            nnzero(rating_matrix),
+            nnzero(rating_matrix) / prod(dim(rating_matrix)) * 100))
+```
+
+```{r heatmap_muestra, fig.cap="Figura 3. Submatriz de los 50 usuarios y 100 películas más activos"}
+top_users  <- order(rowSums(rating_matrix != 0), decreasing = TRUE)[1:50]
+top_movies <- order(colSums(rating_matrix != 0), decreasing = TRUE)[1:100]
+
+submatrix <- as.matrix(rating_matrix[top_users, top_movies])
+submatrix[submatrix == 0] <- NA
+
+melt_sub <- melt(submatrix, varnames = c("Usuario","Película"), value.name = "Rating")
+
+ggplot(melt_sub, aes(x = Película, y = Usuario, fill = Rating)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "#E84855", mid = "#FFBE0B", high = "#3BB273",
+                       midpoint = 3, na.value = "grey90") +
+  labs(
+    title    = "Submatriz Usuario-Película (Top 50 usuarios × Top 100 películas)",
+    subtitle = "Gris = sin calificación | Color = calificación 1–5",
+    x        = "ID Película (ordenado por popularidad)",
+    y        = "ID Usuario (ordenado por actividad)"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(axis.text = element_blank(), axis.ticks = element_blank())
+```
+
+---
+
+# Aplicación de SVD
+
+## Preprocesamiento: centrado por usuario
+
+```{r preprocesamiento}
+R_dense <- as.matrix(rating_matrix)
+
+# Media de cada usuario ignorando celdas sin rating (valor 0)
+R_sin_cero <- R_dense
+R_sin_cero[R_sin_cero == 0] <- NA
+user_means <- rowMeans(R_sin_cero, na.rm = TRUE)
+
+# Restar media de usuario solo sobre ratings existentes
+R_centrada <- R_dense
+for (i in 1:nrow(R_centrada)) {
+  mask <- R_centrada[i, ] != 0
+  R_centrada[i, mask] <- R_centrada[i, mask] - user_means[i]
+}
+
+cat("Preprocesamiento completado.\n")
+cat("Media global de ratings:", round(mean(ratings$rating), 3), "\n")
+cat("Rango de valores centrados:",
+    round(min(R_centrada[R_dense != 0]), 3), "a",
+    round(max(R_centrada[R_dense != 0]), 3), "\n")
+```
+
+## SVD Truncado con k = 50 factores latentes
+
+```{r svd_calculo}
+set.seed(42)
+k <- 50
+svd_result <- irlba(R_centrada, nv = k)
+
+cat("Dimensiones de U:", dim(svd_result$u), "\n")
+cat("Longitud de sigma:", length(svd_result$d), "\n")
+cat("Dimensiones de V:", dim(svd_result$v), "\n")
+cat("\nPrimeros 10 valores singulares:\n")
+print(round(svd_result$d[1:10], 2))
+```
+
+## Varianza explicada
+
+```{r varianza_explicada}
+varianza_total      <- sum(svd_result$d^2)
+varianza_individual <- svd_result$d^2 / varianza_total * 100
+varianza_acumulada  <- cumsum(varianza_individual)
+
+df_varianza <- data.frame(
+  k          = 1:k,
+  individual = varianza_individual,
+  acumulada  = varianza_acumulada
+)
+
+kable(
+  df_varianza[1:15, ] %>%
+    mutate(individual = round(individual, 3), acumulada = round(acumulada, 2)),
+  col.names = c("Factor k", "Varianza Explicada (%)", "Varianza Acumulada (%)"),
+  caption   = "Tabla 2. Varianza explicada por los primeros 15 factores latentes"
+) %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"), full_width = FALSE)
+```
+
+```{r scree_plot, fig.cap="Figura 4. Scree plot y varianza acumulada"}
+p_scree <- ggplot(df_varianza, aes(x = k, y = individual)) +
+  geom_line(color = "#2E86AB", linewidth = 1) +
+  geom_point(color = "#2E86AB", size = 2) +
+  labs(title = "Scree Plot – Varianza por Factor",
+       x = "Factor k", y = "Varianza explicada (%)") +
+  theme_minimal()
+
+p_acum <- ggplot(df_varianza, aes(x = k, y = acumulada)) +
+  geom_area(fill = "#3BB273", alpha = 0.3) +
+  geom_line(color = "#3BB273", linewidth = 1) +
+  geom_hline(yintercept = 50, linetype = "dashed", color = "red",    alpha = 0.7) +
+  geom_hline(yintercept = 80, linetype = "dashed", color = "orange", alpha = 0.7) +
+  annotate("text", x = 45, y = 52, label = "50%", color = "red",    size = 3) +
+  annotate("text", x = 45, y = 82, label = "80%", color = "orange", size = 3) +
+  labs(title = "Varianza Acumulada",
+       x = "Número de factores k", y = "Varianza acumulada (%)") +
+  theme_minimal()
+
+grid.arrange(p_scree, p_acum, ncol = 2)
+```
+
+---
+
+# Reconstrucción y Predicción de Ratings
+
+```{r reconstruccion}
+# M_approx = U · diag(sigma) · Vt  +  media por usuario
+R_approx <- svd_result$u %*% diag(svd_result$d) %*% t(svd_result$v)
+
+for (i in 1:nrow(R_approx)) {
+  R_approx[i, ] <- R_approx[i, ] + user_means[i]
+}
+
+# Clipear al rango válido [1, 5]
+R_approx <- pmin(pmax(R_approx, 1), 5)
+
+cat("Rango de ratings reconstruidos:",
+    round(min(R_approx), 3), "–", round(max(R_approx), 3), "\n")
+```
+
+## Error de reconstrucción (RMSE y MAE)
+
+```{r rmse}
+mask    <- R_dense != 0
+errores <- R_approx[mask] - R_dense[mask]
+
+rmse <- sqrt(mean(errores^2))
+mae  <- mean(abs(errores))
+
+cat(sprintf("RMSE (sobre ratings conocidos): %.4f\n", rmse))
+cat(sprintf("MAE  (sobre ratings conocidos): %.4f\n", mae))
+```
+
+## Comparativa de k vs RMSE
+
+```{r rmse_vs_k, fig.cap="Figura 5. RMSE según el número de factores latentes k"}
+ks      <- c(5, 10, 20, 30, 40, 50)
+rmse_ks <- numeric(length(ks))
+
+for (idx in seq_along(ks)) {
+  ki   <- ks[idx]
+  R_ki <- svd_result$u[, 1:ki] %*%
+          diag(svd_result$d[1:ki]) %*%
+          t(svd_result$v[, 1:ki])
+  for (i in 1:nrow(R_ki)) R_ki[i, ] <- R_ki[i, ] + user_means[i]
+  R_ki        <- pmin(pmax(R_ki, 1), 5)
+  rmse_ks[idx] <- sqrt(mean((R_ki[mask] - R_dense[mask])^2))
+}
+
+df_rmse <- data.frame(k = ks, RMSE = rmse_ks)
+
+kable(df_rmse %>% mutate(RMSE = round(RMSE, 4)),
+      caption = "Tabla 3. RMSE según número de factores latentes k") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"), full_width = FALSE)
+
+ggplot(df_rmse, aes(x = k, y = RMSE)) +
+  geom_line(color = "#E84855", linewidth = 1.2) +
+  geom_point(color = "#E84855", size = 3) +
+  geom_text(aes(label = round(RMSE, 3)), vjust = -0.8, size = 3.2) +
+  labs(
+    title    = "RMSE vs. Número de Factores Latentes (k)",
+    subtitle = "Evaluado sobre los ratings conocidos del dataset completo",
+    x        = "Factores latentes k",
+    y        = "RMSE"
+  ) +
+  theme_minimal()
+```
+
+---
+
+# Espacio Latente: Usuarios y Películas
+
+## Usuarios en el espacio latente
+
+```{r espacio_usuarios, fig.cap="Figura 6. Proyección de usuarios en los dos primeros factores latentes"}
+df_users_svd <- data.frame(
+  user_id = 1:943,
+  F1      = svd_result$u[, 1],
+  F2      = svd_result$u[, 2]
+) %>%
+  left_join(users, by = "user_id")
+
+ggplot(df_users_svd, aes(x = F1, y = F2, color = gender)) +
+  geom_point(alpha = 0.6, size = 1.8) +
+  scale_color_manual(values = c("M" = "#2E86AB", "F" = "#E84855"),
+                     labels  = c("M" = "Masculino", "F" = "Femenino")) +
+  labs(
+    title  = "Proyección de Usuarios – Factores Latentes 1 y 2",
+    x      = "Factor Latente 1",
+    y      = "Factor Latente 2",
+    color  = "Género"
+  ) +
+  theme_minimal()
+```
+
+```{r espacio_usuarios_ocupacion, fig.cap="Figura 7. Proyección de usuarios por ocupación (top 6)"}
+top_ocup <- users %>%
+  count(occupation) %>%
+  arrange(desc(n)) %>%
+  head(6) %>%
+  pull(occupation)
+
+df_users_svd %>%
+  filter(occupation %in% top_ocup) %>%
+  ggplot(aes(x = F1, y = F2, color = occupation)) +
+  geom_point(alpha = 0.7, size = 2) +
+  labs(title = "Proyección de Usuarios por Ocupación (Top 6)",
+       x = "Factor Latente 1", y = "Factor Latente 2", color = "Ocupación") +
+  theme_minimal()
+```
+
+## Películas en el espacio latente
+
+```{r espacio_peliculas, fig.cap="Figura 8. Top 200 películas más populares en el espacio latente"}
+popularidad <- colSums(rating_matrix != 0)
+top200_idx  <- order(popularidad, decreasing = TRUE)[1:200]
+
+df_movies_svd <- data.frame(
+  item_id   = 1:1682,
+  F1        = svd_result$v[, 1],
+  F2        = svd_result$v[, 2],
+  n_ratings = as.numeric(popularidad)
+) %>%
+  left_join(movies %>% select(item_id, title, action, comedy, drama,
+                               romance, thriller, horror, scifi),
+            by = "item_id") %>%
+  filter(item_id %in% top200_idx) %>%
+  mutate(genero_dom = case_when(
+    drama    == 1 ~ "Drama",
+    comedy   == 1 ~ "Comedia",
+    action   == 1 ~ "Acción",
+    romance  == 1 ~ "Romance",
+    thriller == 1 ~ "Thriller",
+    horror   == 1 ~ "Horror",
+    scifi    == 1 ~ "Sci-Fi",
+    TRUE          ~ "Otro"
+  ))
+
+ggplot(df_movies_svd, aes(x = F1, y = F2, color = genero_dom, size = n_ratings)) +
+  geom_point(alpha = 0.7) +
+  scale_size_continuous(range = c(1.5, 5), name = "Nº de ratings") +
+  labs(
+    title    = "Espacio Latente de Películas (Top 200 más populares)",
+    subtitle = "Factores 1 y 2 de SVD – coloreado por género dominante",
+    x        = "Factor Latente 1",
+    y        = "Factor Latente 2",
+    color    = "Género"
+  ) +
+  theme_minimal()
+```
+
+## Similitud coseno entre películas
+
+```{r similitud_coseno}
+cos_sim <- function(a, b) sum(a * b) / (sqrt(sum(a^2)) * sqrt(sum(b^2)))
+
+# Película de referencia: Toy Story (item_id = 1)
+ref_id  <- 1
+ref_vec <- svd_result$v[ref_id, ]
+
+similitudes <- sapply(1:1682, function(j) cos_sim(ref_vec, svd_result$v[j, ]))
+
+top10_sim <- data.frame(item_id = 1:1682, similitud = similitudes) %>%
+  left_join(movies %>% select(item_id, title), by = "item_id") %>%
+  arrange(desc(similitud)) %>%
+  filter(item_id != ref_id) %>%
+  head(10)
+
+kable(
+  top10_sim %>% select(title, similitud) %>% mutate(similitud = round(similitud, 4)),
+  col.names = c("Película", "Similitud Coseno"),
+  caption   = "Tabla 4. Top 10 películas más similares a Toy Story (1995) en el espacio latente"
+) %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"), full_width = FALSE)
+```
+
+---
+
+# Sistema de Recomendación
+
+```{r recomendaciones}
+recomendar <- function(uid, n = 10) {
+  predicciones <- R_approx[uid, ]
+  vistas       <- which(R_dense[uid, ] != 0)
+  no_vistas    <- setdiff(1:1682, vistas)
+
+  # Obtener índices y ratings de las top-n películas no vistas
+  pred_no_vistas <- predicciones[no_vistas]
+  top_idx        <- no_vistas[order(pred_no_vistas, decreasing = TRUE)[1:n]]
+  top_ratings    <- round(predicciones[top_idx], 3)
+
+  data.frame(
+    item_id         = as.integer(top_idx),
+    rating_predicho = as.numeric(top_ratings)
+  ) %>%
+    left_join(movies %>% select(item_id, title), by = "item_id") %>%
+    select(title, rating_predicho)
+}
+
+recs_u1 <- recomendar(uid = 1, n = 10)
+
+kable(recs_u1,
+      col.names = c("Película Recomendada", "Rating Predicho"),
+      caption   = "Tabla 5. Top 10 recomendaciones para el Usuario 1") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"), full_width = FALSE)
+```
+
+```{r peliculas_vistas_u1}
+vistas_u1 <- ratings %>%
+  filter(user_id == 1) %>%
+  left_join(movies %>% select(item_id, title), by = "item_id") %>%
+  arrange(desc(rating)) %>%
+  head(10) %>%
+  select(title, rating)
+
+kable(vistas_u1,
+      col.names = c("Película Vista", "Rating dado"),
+      caption   = "Tabla 6. Películas mejor calificadas por el Usuario 1 (historial)") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"), full_width = FALSE)
+```
+
+---
+
+# Análisis de los Factores Latentes
+
+```{r top_peliculas_por_factor, fig.cap="Figura 9. Películas con mayor peso en los primeros 4 factores latentes"}
+plots <- lapply(1:4, function(fi) {
+  data.frame(item_id = 1:1682, peso = svd_result$v[, fi]) %>%
+    left_join(movies %>% select(item_id, title), by = "item_id") %>%
+    mutate(title_short = substr(title, 1, 25),
+           signo = ifelse(peso > 0, "Positivo", "Negativo")) %>%
+    arrange(desc(abs(peso))) %>%
+    head(8) %>%
+    ggplot(aes(x = reorder(title_short, abs(peso)), y = peso, fill = signo)) +
+    geom_col() +
+    coord_flip() +
+    scale_fill_manual(values = c("Positivo" = "#3BB273", "Negativo" = "#E84855")) +
+    labs(title = paste("Factor", fi), x = NULL, y = "Peso") +
+    theme_minimal(base_size = 9) +
+    theme(legend.position = "none")
+})
+
+grid.arrange(grobs = plots, ncol = 2)
+```
+
+```{r valores_singulares, fig.cap="Figura 10. Magnitud de los 50 valores singulares"}
+data.frame(k = 1:k, sigma = svd_result$d) %>%
+  ggplot(aes(x = k, y = sigma)) +
+  geom_col(fill = "#2E86AB", width = 0.7) +
+  labs(
+    title    = "Valores Singulares de la Descomposición SVD",
+    subtitle = "Los primeros valores concentran la mayor parte de la información",
+    x        = "Factor k",
+    y        = expression(sigma[k])
+  ) +
+  theme_minimal()
+```
+
+---
+
+# Interpretación de Resultados
+
+```{r resumen_final}
+resumen_final <- data.frame(
+  Métrica = c(
+    "Dimensiones originales (usuarios × películas)",
+    "Factores latentes utilizados (k)",
+    "Varianza explicada con k=50",
+    "Varianza explicada con k=10",
+    "RMSE de reconstrucción (k=50)",
+    "MAE de reconstrucción (k=50)",
+    "Densidad de la matriz"
+  ),
+  Valor = c(
+    "943 × 1,682",
+    "50",
+    paste0(round(varianza_acumulada[50], 1), "%"),
+    paste0(round(varianza_acumulada[10], 1), "%"),
+    round(rmse, 4),
+    round(mae, 4),
+    paste0(round(densidad * 100, 2), "%")
+  )
+)
+
+kable(resumen_final, caption = "Tabla 7. Resumen de resultados del experimento SVD") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"), full_width = FALSE)
+```
+
+## Discusión
+
+Con solo `k=50` factores latentes se captura el
+`r round(varianza_acumulada[50], 1)`% de la varianza total de la matriz usuario-película,
+lo que demuestra la capacidad de SVD para comprimir compactamente las preferencias
+de 943 usuarios sobre 1,682 películas.
+
+El scree plot muestra una caída pronunciada en los primeros factores, indicando que
+la estructura principal del dataset está concentrada en pocas dimensiones. Los primeros
+factores capturan preferencias globales (géneros populares), mientras que los posteriores
+reflejan gustos más específicos.
+
+El RMSE de `r round(rmse, 4)` y el MAE de `r round(mae, 4)` están medidos sobre los
+ratings conocidos (conjunto de entrenamiento). Para una evaluación de generalización
+rigurosa se debería usar los archivos `u1.base`/`u1.test` del dataset original.
+Variantes como SVD++ incorporan regularización y sesgos de usuario/ítem para mejorar
+la generalización sobre datos no vistos.
+
+---
+
+*Fin del análisis SVD – Tarea 2, CC3074 Minería de Datos*

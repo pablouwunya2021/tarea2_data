@@ -1,0 +1,577 @@
+---
+title: "Tarea 2 – ICA: Independent Component Analysis"
+subtitle: "CC3074 – Minería de Datos | Universidad del Valle de Guatemala"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo      = TRUE,
+  warning   = FALSE,
+  message   = FALSE,
+  fig.align = "center",
+  fig.width = 9,
+  fig.height = 5
+)
+```
+
+```{r librerias}
+paquetes <- c("fastICA", "ggplot2", "dplyr", "tidyr",
+              "knitr", "kableExtra", "gridExtra", "scales")
+nuevos <- paquetes[!paquetes %in% installed.packages()[,"Package"]]
+if (length(nuevos)) install.packages(nuevos, repos = "https://cran.r-project.org")
+
+library(fastICA)    # ICA (algoritmo FastICA)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(knitr)
+library(kableExtra)
+library(gridExtra)
+library(scales)
+```
+
+---
+
+# Dataset: MIT-BIH Arrhythmia – P-Wave Annotations
+
+## Descripción
+
+El dataset **MIT-BIH Arrhythmia Database** contiene registros de ECG de 2 canales
+(**MLII** y **V5**) a 360 Hz, anotados por expertos. La versión utilizada
+incluye anotaciones de **ondas P** (P-wave), que corresponden a la
+despolarización auricular del corazón.
+
+Para este análisis se extrajeron **ventanas de 73 muestras** (~200ms)
+centradas en cada anotación de onda P, para los dos canales simultáneamente.
+Esto produce un dataset donde cada fila es un latido y las columnas son
+las muestras temporales de cada canal — ideal para ICA, ya que los dos
+canales son mezclas de las mismas fuentes eléctricas cardíacas.
+
+```{r carga}
+# El archivo pwave_dataset.csv debe estar en la misma carpeta que este .Rmd
+df <- read.csv("pwave_dataset.csv")
+
+cat("Dimensiones:", nrow(df), "filas ×", ncol(df), "columnas\n")
+cat("Registros (pacientes):", n_distinct(df$record), "\n")
+cat("Total de latidos:", nrow(df), "\n")
+cat("Columnas de señal MLII:", sum(grepl("^MLII_", names(df))), "\n")
+cat("Columnas de señal V5:  ", sum(grepl("^V5_",   names(df))), "\n")
+```
+
+```{r tabla_registros}
+df %>%
+  count(record, name = "n_latidos") %>%
+  arrange(desc(n_latidos)) %>%
+  kable(col.names = c("Registro", "Latidos"), 
+        caption = "Tabla 1. Número de latidos por registro") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE)
+```
+
+---
+
+# Preparación de la señal para ICA
+
+## Construcción de la matriz de mezcla
+
+```{r preparacion}
+# Extraer señales promedio de MLII y V5 (una forma por cada canal)
+# Para ICA necesitamos una matriz X de dimensiones (observaciones × canales)
+# donde cada columna es una señal mezclada diferente.
+# Usaremos la señal promedio de cada canal como representación del latido típico.
+
+WINDOW <- 73  # muestras por ventana (36 a cada lado del pico P)
+
+# Matriz de señales: filas = latidos, columnas = muestras temporales
+X_mlii <- df %>% select(starts_with("MLII_")) %>% as.matrix()
+X_v5   <- df %>% select(starts_with("V5_"))   %>% as.matrix()
+
+# Para ICA clásica: necesitamos señales en el tiempo
+# Construimos dos señales largas concatenando todos los latidos
+signal_mlii <- as.numeric(t(X_mlii))   # señal MLII continua
+signal_v5   <- as.numeric(t(X_v5))     # señal V5 continua
+
+# Matriz de mezcla para ICA: N muestras × 2 canales
+X_ica <- cbind(signal_mlii, signal_v5)
+
+cat("Dimensiones de la matriz para ICA:", dim(X_ica), "\n")
+cat("(filas = muestras temporales, columnas = canales)\n")
+```
+
+## Visualización de las señales mezcladas originales
+
+```{r plot_senales_originales, fig.cap="Figura 1. Señales ECG originales MLII y V5 (primeros 10 latidos)"}
+n_latidos_plot <- 10
+n_muestras_plot <- n_latidos_plot * WINDOW
+
+df_plot <- data.frame(
+  t      = 1:n_muestras_plot,
+  MLII   = signal_mlii[1:n_muestras_plot],
+  V5     = signal_v5[1:n_muestras_plot]
+) %>%
+  pivot_longer(c(MLII, V5), names_to = "canal", values_to = "amplitud")
+
+ggplot(df_plot, aes(x = t, y = amplitud, color = canal)) +
+  geom_line(linewidth = 0.5) +
+  # Líneas verticales separando cada latido
+  geom_vline(xintercept = seq(WINDOW, n_muestras_plot, WINDOW),
+             linetype = "dotted", alpha = 0.3, color = "grey40") +
+  facet_wrap(~canal, ncol = 1, scales = "free_y") +
+  scale_color_manual(values = c("MLII" = "#2E86AB", "V5" = "#E84855")) +
+  labs(
+    title    = "Señales ECG Originales – Primeros 10 latidos",
+    subtitle = "Cada sección entre líneas punteadas es un latido (ventana P-wave)",
+    x        = "Muestra temporal",
+    y        = "Amplitud (mV)",
+    color    = "Canal"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "none")
+```
+
+## Latido promedio por canal
+
+```{r latido_promedio, fig.cap="Figura 2. Forma promedio de la onda P en cada canal"}
+t_vec <- seq(-WINDOW/2, WINDOW/2, length.out = WINDOW) / 360 * 1000  # en ms
+
+df_avg <- data.frame(
+  t_ms   = t_vec,
+  MLII   = colMeans(X_mlii),
+  V5     = colMeans(X_v5),
+  MLII_sd = apply(X_mlii, 2, sd),
+  V5_sd   = apply(X_v5,   2, sd)
+)
+
+p_mlii <- ggplot(df_avg, aes(x = t_ms)) +
+  geom_ribbon(aes(ymin = MLII - MLII_sd, ymax = MLII + MLII_sd),
+              fill = "#2E86AB", alpha = 0.2) +
+  geom_line(aes(y = MLII), color = "#2E86AB", linewidth = 1) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  labs(title = "Canal MLII", x = "Tiempo relativo al pico P (ms)", y = "Amplitud (mV)") +
+  theme_minimal()
+
+p_v5 <- ggplot(df_avg, aes(x = t_ms)) +
+  geom_ribbon(aes(ymin = V5 - V5_sd, ymax = V5 + V5_sd),
+              fill = "#E84855", alpha = 0.2) +
+  geom_line(aes(y = V5), color = "#E84855", linewidth = 1) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  labs(title = "Canal V5", x = "Tiempo relativo al pico P (ms)", y = "Amplitud (mV)") +
+  theme_minimal()
+
+grid.arrange(p_mlii, p_v5, ncol = 2)
+```
+
+---
+
+# Aplicación de ICA
+
+## Preprocesamiento: centrado y blanqueado
+
+```{r preprocesamiento_ica}
+# FastICA realiza internamente el centrado y blanqueado,
+# pero lo hacemos explícitamente para transparencia
+
+# Centrado
+X_centrada <- scale(X_ica, center = TRUE, scale = FALSE)
+
+cat("Media antes del centrado - MLII:", round(mean(X_ica[,1]), 5), "\n")
+cat("Media después del centrado - MLII:", round(mean(X_centrada[,1]), 5), "\n")
+cat("Correlación entre canales antes de ICA:",
+    round(cor(X_ica[,1], X_ica[,2]), 4), "\n")
+```
+
+## FastICA con n = 2 componentes
+
+```{r ica_ejecucion}
+set.seed(42)
+
+ica_result <- fastICA(
+  X          = X_ica,
+  n.comp     = 2,           # número de fuentes a separar
+  alg.typ    = "parallel",  # actualización paralela de todas las componentes
+  fun        = "logcosh",   # función de contraste (aproxima negentropía)
+  alpha      = 1,           # parámetro de logcosh
+  method     = "C",         # implementación en C (más rápida)
+  row.norm   = FALSE,
+  maxit      = 200,
+  tol        = 1e-04,
+  verbose    = FALSE
+)
+
+cat("Componentes independientes extraídas:", ncol(ica_result$S), "\n")
+cat("Dimensiones de S (fuentes):", dim(ica_result$S), "\n")
+cat("Dimensiones de A (matriz de mezcla):", dim(ica_result$A), "\n")
+cat("Dimensiones de W (matriz de separación):", dim(ica_result$W), "\n")
+
+# Correlación entre componentes ICA (debe ser ~0)
+cat("\nCorrelación entre IC1 e IC2:",
+    round(cor(ica_result$S[,1], ica_result$S[,2]), 6), "\n")
+```
+
+## Matriz de mezcla estimada
+
+```{r matriz_mezcla}
+A_df <- as.data.frame(ica_result$A)
+colnames(A_df) <- c("IC1", "IC2")
+rownames(A_df) <- c("MLII", "V5")
+
+kable(round(A_df, 4),
+      caption = "Tabla 2. Matriz de mezcla estimada A (cómo se combinan las fuentes en cada canal)") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE)
+
+W_df <- as.data.frame(ica_result$W)
+colnames(W_df) <- c("MLII", "V5")
+rownames(W_df) <- c("IC1", "IC2")
+
+kable(round(W_df, 4),
+      caption = "Tabla 3. Matriz de separación W (cómo se recuperan las fuentes desde los canales)") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE)
+```
+
+---
+
+# Análisis de los Componentes Independientes
+
+## Visualización de las señales separadas
+
+```{r plot_componentes, fig.cap="Figura 3. Componentes independientes extraídas por ICA (primeros 10 latidos)"}
+df_ica_plot <- data.frame(
+  t   = 1:n_muestras_plot,
+  IC1 = ica_result$S[1:n_muestras_plot, 1],
+  IC2 = ica_result$S[1:n_muestras_plot, 2]
+) %>%
+  pivot_longer(c(IC1, IC2), names_to = "componente", values_to = "amplitud")
+
+ggplot(df_ica_plot, aes(x = t, y = amplitud, color = componente)) +
+  geom_line(linewidth = 0.5) +
+  geom_vline(xintercept = seq(WINDOW, n_muestras_plot, WINDOW),
+             linetype = "dotted", alpha = 0.3, color = "grey40") +
+  facet_wrap(~componente, ncol = 1, scales = "free_y") +
+  scale_color_manual(values = c("IC1" = "#3BB273", "IC2" = "#FF6B35")) +
+  labs(
+    title    = "Componentes Independientes – Primeros 10 latidos",
+    subtitle = "Señales separadas por FastICA",
+    x        = "Muestra temporal",
+    y        = "Amplitud (u.a.)",
+    color    = "Componente"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "none")
+```
+
+## Comparación señales originales vs componentes
+
+```{r comparacion_4paneles, fig.height=8, fig.cap="Figura 4. Señales originales (arriba) vs componentes ICA (abajo)"}
+df_orig <- data.frame(
+  t         = 1:n_muestras_plot,
+  amplitud  = signal_mlii[1:n_muestras_plot],
+  señal     = "MLII (original)"
+)
+df_orig2 <- data.frame(
+  t         = 1:n_muestras_plot,
+  amplitud  = signal_v5[1:n_muestras_plot],
+  señal     = "V5 (original)"
+)
+df_ic1 <- data.frame(
+  t         = 1:n_muestras_plot,
+  amplitud  = ica_result$S[1:n_muestras_plot, 1],
+  señal     = "IC1 (separada)"
+)
+df_ic2 <- data.frame(
+  t         = 1:n_muestras_plot,
+  amplitud  = ica_result$S[1:n_muestras_plot, 2],
+  señal     = "IC2 (separada)"
+)
+
+df_4 <- bind_rows(df_orig, df_orig2, df_ic1, df_ic2) %>%
+  mutate(señal = factor(señal, levels = c("MLII (original)","V5 (original)",
+                                           "IC1 (separada)","IC2 (separada)")))
+
+colores_4 <- c("MLII (original)" = "#2E86AB", "V5 (original)"  = "#E84855",
+               "IC1 (separada)"  = "#3BB273", "IC2 (separada)" = "#FF6B35")
+
+ggplot(df_4, aes(x = t, y = amplitud, color = señal)) +
+  geom_line(linewidth = 0.5) +
+  geom_vline(xintercept = seq(WINDOW, n_muestras_plot, WINDOW),
+             linetype = "dotted", alpha = 0.3, color = "grey40") +
+  facet_wrap(~señal, ncol = 1, scales = "free_y") +
+  scale_color_manual(values = colores_4) +
+  labs(
+    title = "Señales Originales vs Componentes Independientes",
+    x     = "Muestra temporal",
+    y     = "Amplitud"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "none")
+```
+
+## Forma promedio de cada componente (morfología P-wave)
+
+```{r morfologia_componentes, fig.cap="Figura 5. Morfología promedio de cada componente ICA en el ciclo de la onda P"}
+S_mat <- ica_result$S
+n_beats <- floor(nrow(S_mat) / WINDOW)
+
+# Reshape: cada fila = un latido
+IC1_beats <- matrix(S_mat[1:(n_beats*WINDOW), 1], nrow = n_beats, byrow = TRUE)
+IC2_beats <- matrix(S_mat[1:(n_beats*WINDOW), 2], nrow = n_beats, byrow = TRUE)
+
+df_morf <- data.frame(
+  t_ms  = t_vec,
+  IC1   = colMeans(IC1_beats),
+  IC2   = colMeans(IC2_beats),
+  IC1_sd = apply(IC1_beats, 2, sd),
+  IC2_sd = apply(IC2_beats, 2, sd)
+)
+
+p_ic1 <- ggplot(df_morf, aes(x = t_ms)) +
+  geom_ribbon(aes(ymin = IC1 - IC1_sd, ymax = IC1 + IC1_sd),
+              fill = "#3BB273", alpha = 0.2) +
+  geom_line(aes(y = IC1), color = "#3BB273", linewidth = 1) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  labs(title = "Componente Independiente 1 (IC1)",
+       x = "Tiempo relativo al pico P (ms)", y = "Amplitud (u.a.)") +
+  theme_minimal()
+
+p_ic2 <- ggplot(df_morf, aes(x = t_ms)) +
+  geom_ribbon(aes(ymin = IC2 - IC2_sd, ymax = IC2 + IC2_sd),
+              fill = "#FF6B35", alpha = 0.2) +
+  geom_line(aes(y = IC2), color = "#FF6B35", linewidth = 1) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  labs(title = "Componente Independiente 2 (IC2)",
+       x = "Tiempo relativo al pico P (ms)", y = "Amplitud (u.a.)") +
+  theme_minimal()
+
+grid.arrange(p_ic1, p_ic2, ncol = 2)
+```
+
+---
+
+# Comparación PCA vs ICA
+
+```{r pca_comparacion}
+# PCA para comparar con ICA
+pca_result <- prcomp(X_ica, center = TRUE, scale. = FALSE)
+
+cat("Varianza explicada por PCA:\n")
+print(round(summary(pca_result)$importance[, 1:2], 4))
+```
+
+```{r plot_pca_vs_ica, fig.cap="Figura 6. Espacio de proyección: PCA vs ICA"}
+df_pca_scatter <- data.frame(
+  PC1 = pca_result$x[1:5000, 1],
+  PC2 = pca_result$x[1:5000, 2],
+  record = rep(df$record, each = WINDOW)[1:5000]
+)
+
+df_ica_scatter <- data.frame(
+  IC1 = ica_result$S[1:5000, 1],
+  IC2 = ica_result$S[1:5000, 2],
+  record = rep(df$record, each = WINDOW)[1:5000]
+)
+
+p_pca_s <- ggplot(df_pca_scatter, aes(x = PC1, y = PC2, color = record)) +
+  geom_point(alpha = 0.3, size = 0.5) +
+  labs(title = "PCA – PC1 vs PC2", x = "PC1", y = "PC2") +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "none")
+
+p_ica_s <- ggplot(df_ica_scatter, aes(x = IC1, y = IC2, color = record)) +
+  geom_point(alpha = 0.3, size = 0.5) +
+  labs(title = "ICA – IC1 vs IC2", x = "IC1", y = "IC2") +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "none")
+
+grid.arrange(p_pca_s, p_ica_s, ncol = 2)
+```
+
+```{r tabla_pca_vs_ica}
+# Correlaciones cruzadas entre componentes
+cor_pca <- cor(pca_result$x[,1], pca_result$x[,2])
+cor_ica <- cor(ica_result$S[,1], ica_result$S[,2])
+
+# Curtosis de cada componente (ICA maximiza no-gaussianidad → mayor curtosis)
+kurt <- function(x) mean((x - mean(x))^4) / mean((x - mean(x))^2)^2 - 3
+
+comp_df <- data.frame(
+  Métrica = c(
+    "Correlación entre comp. 1 y 2",
+    "Curtosis comp. 1",
+    "Curtosis comp. 2",
+    "Criterio de separación"
+  ),
+  PCA = c(
+    round(cor_pca, 6),
+    round(kurt(pca_result$x[,1]), 3),
+    round(kurt(pca_result$x[,2]), 3),
+    "Máx. varianza (ortogonalidad)"
+  ),
+  ICA = c(
+    round(cor_ica, 6),
+    round(kurt(ica_result$S[,1]), 3),
+    round(kurt(ica_result$S[,2]), 3),
+    "Máx. no-gaussianidad (independencia)"
+  )
+)
+
+kable(comp_df,
+      col.names = c("Métrica", "PCA", "ICA"),
+      caption   = "Tabla 4. Comparación PCA vs ICA sobre las señales ECG") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE) %>%
+  column_spec(1, bold = TRUE)
+```
+
+## Distribución de las componentes (gaussianidad)
+
+```{r dist_componentes, fig.cap="Figura 7. Distribución de PCA e ICA: ICA debe ser más no-gaussiana"}
+n_samp <- 10000
+
+df_dist <- data.frame(
+  valor      = c(scale(pca_result$x[1:n_samp,1]),
+                 scale(pca_result$x[1:n_samp,2]),
+                 scale(ica_result$S[1:n_samp,1]),
+                 scale(ica_result$S[1:n_samp,2])),
+  componente = rep(c("PCA – PC1","PCA – PC2","ICA – IC1","ICA – IC2"),
+                   each = n_samp)
+)
+
+ggplot(df_dist, aes(x = valor, fill = componente)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 60,
+                 alpha = 0.7, color = "white") +
+  stat_function(fun = dnorm, args = list(mean=0, sd=1),
+                color = "black", linetype = "dashed", linewidth = 0.8) +
+  facet_wrap(~componente, ncol = 2, scales = "free_y") +
+  scale_fill_manual(values = c("PCA – PC1" = "#2E86AB", "PCA – PC2" = "#60B4D8",
+                                "ICA – IC1" = "#3BB273", "ICA – IC2" = "#FF6B35")) +
+  labs(
+    title    = "Distribución de Componentes PCA vs ICA",
+    subtitle = "Línea punteada = distribución normal estándar de referencia",
+    x        = "Valor estandarizado",
+    y        = "Densidad"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "none")
+```
+
+---
+
+# ICA por paciente
+
+```{r ica_por_paciente, fig.height=8, fig.cap="Figura 8. Morfología promedio de IC1 por paciente"}
+registros <- unique(df$record)
+
+df_por_paciente <- lapply(registros, function(rec) {
+  idx    <- which(df$record == rec)
+  X_sub  <- X_ica[unlist(lapply(idx, function(i) ((i-1)*WINDOW+1):(i*WINDOW))), ]
+  if (nrow(X_sub) < 100) return(NULL)
+
+  set.seed(42)
+  ica_sub <- fastICA(X_sub, n.comp = 2, alg.typ = "parallel",
+                     fun = "logcosh", method = "C",
+                     maxit = 200, tol = 1e-4, verbose = FALSE)
+
+  n_b   <- floor(nrow(ica_sub$S) / WINDOW)
+  beats <- matrix(ica_sub$S[1:(n_b*WINDOW), 1], nrow = n_b, byrow = TRUE)
+
+  data.frame(
+    t_ms   = t_vec,
+    IC1    = colMeans(beats),
+    record = rec
+  )
+}) %>% bind_rows()
+
+ggplot(df_por_paciente, aes(x = t_ms, y = IC1, color = record)) +
+  geom_line(linewidth = 0.8) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey60") +
+  facet_wrap(~record, ncol = 3, scales = "free_y") +
+  labs(
+    title    = "Morfología IC1 por Paciente",
+    subtitle = "Promedio de la primera componente independiente",
+    x        = "Tiempo relativo al pico P (ms)",
+    y        = "Amplitud IC1 (u.a.)"
+  ) +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "none")
+```
+
+---
+
+# Interpretación de Resultados
+
+## Resumen del experimento
+
+```{r resumen_final}
+resumen_final <- data.frame(
+  Métrica = c(
+    "Total de latidos analizados",
+    "Registros (pacientes)",
+    "Ventana por latido",
+    "Canales de entrada",
+    "Componentes independientes",
+    "Función de contraste",
+    "Correlación IC1–IC2",
+    "Curtosis IC1",
+    "Curtosis IC2"
+  ),
+  Valor = c(
+    nrow(df),
+    n_distinct(df$record),
+    paste0(WINDOW, " muestras (~", round(WINDOW/360*1000), " ms)"),
+    "2 (MLII, V5)",
+    "2",
+    "logcosh",
+    round(cor(ica_result$S[,1], ica_result$S[,2]), 6),
+    round(kurt(ica_result$S[,1]), 3),
+    round(kurt(ica_result$S[,2]), 3)
+  )
+)
+
+kable(resumen_final,
+      caption = "Tabla 5. Resumen del experimento ICA") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE)
+```
+
+## Discusión
+
+ICA logra separar las dos señales ECG (MLII y V5) en dos componentes
+independientes estadísticamente, con una correlación entre IC1 e IC2
+de prácticamente cero — confirmando la separación exitosa.
+
+**Sobre las componentes:** La curtosis de las componentes ICA es mayor en
+valor absoluto que la de las componentes PCA, lo cual es consistente con
+el objetivo de ICA: maximizar la no-gaussianidad. Señales cardíacas reales
+tienen distribuciones de cola pesada (alta curtosis) porque la mayor parte
+del tiempo la señal es ruido de bajo nivel con pulsos puntuales de alta
+amplitud en cada latido.
+
+**IC1 vs IC2:** Una de las componentes típicamente captura la morfología
+principal de la onda P (componente atrial dominante), mientras que la otra
+captura variaciones residuales o actividad de fondo. La morfología promedio
+por paciente muestra variabilidad inter-sujeto, lo que refleja diferencias
+anatómicas en la orientación del vector de despolarización auricular.
+
+**ICA vs PCA:** Mientras PCA garantiza ortogonalidad (covarianza cero),
+ICA garantiza independencia estadística de orden superior. En señales
+biomédicas esto es crucial: dos electrodos distintos registran la misma
+actividad eléctrica cardíaca con distintos pesos según la geometría del
+cuerpo, y ICA puede deshacer esta mezcla recuperando las fuentes originales.
+
+**Limitaciones:** Con solo 2 canales se pueden separar como máximo 2 fuentes
+independientes. En EEG de 64 canales, ICA puede separar decenas de fuentes
+(actividad cerebral, artefactos oculares, musculares, etc.).
+
+---
+
+*Fin del análisis ICA – Tarea 2, CC3074 Minería de Datos*

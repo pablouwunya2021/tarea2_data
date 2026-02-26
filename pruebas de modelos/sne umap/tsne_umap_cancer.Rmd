@@ -1,0 +1,573 @@
+---
+title: "Tarea 2 – t-SNE y UMAP: Visualización No Lineal"
+subtitle: "CC3074 – Minería de Datos | Universidad del Valle de Guatemala"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo      = TRUE,
+  warning   = FALSE,
+  message   = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 6
+)
+```
+
+```{r librerias}
+paquetes <- c("Rtsne", "umap", "ggplot2", "dplyr", "tidyr",
+              "scales", "knitr", "kableExtra", "gridExtra", "GGally")
+nuevos <- paquetes[!paquetes %in% installed.packages()[,"Package"]]
+if (length(nuevos)) install.packages(nuevos, repos = "https://cran.r-project.org")
+
+library(Rtsne)      # t-SNE
+library(umap)       # UMAP
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(scales)
+library(knitr)
+library(kableExtra)
+library(gridExtra)
+```
+
+---
+
+# Dataset: Breast Cancer Wisconsin
+
+## Descripción
+
+El dataset **Breast Cancer Wisconsin (Diagnostic)** contiene mediciones de núcleos
+celulares obtenidas mediante aspiración con aguja fina (FNA) de masas mamarias.
+Cada muestra está etiquetada como **M** (maligno) o **B** (benigno).
+Cuenta con **569 muestras** y **30 features numéricas** calculadas a partir de
+imágenes digitalizadas: radio, textura, perímetro, área, suavidad, compacidad,
+concavidad, simetría y dimensión fractal — cada una en tres versiones
+(mean, se, worst).
+
+## Carga y exploración
+
+```{r carga}
+# El archivo data.csv debe estar en la misma carpeta que este .Rmd
+df <- read.csv("data.csv")
+
+# Eliminar columna id y la última columna vacía si existe
+df <- df %>% select(-id) %>% select(where(~ !all(is.na(.))))
+
+cat("Dimensiones:", nrow(df), "filas ×", ncol(df), "columnas\n")
+cat("Diagnósticos:\n")
+print(table(df$diagnosis))
+```
+
+```{r tabla_resumen}
+resumen <- df %>%
+  summarise(
+    Muestras      = n(),
+    Features      = ncol(.) - 1,
+    Maligno_n     = sum(diagnosis == "M"),
+    Benigno_n     = sum(diagnosis == "B"),
+    Maligno_pct   = round(mean(diagnosis == "M") * 100, 1),
+    Benigno_pct   = round(mean(diagnosis == "B") * 100, 1)
+  )
+
+kable(resumen,
+      col.names = c("Muestras","Features","Maligno (n)","Benigno (n)",
+                    "Maligno (%)","Benigno (%)"),
+      caption = "Tabla 1. Composición del dataset Breast Cancer Wisconsin") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE)
+```
+
+```{r dist_features, fig.cap="Figura 1. Distribución de las 10 features _mean"}
+df %>%
+  select(diagnosis, ends_with("_mean")) %>%
+  pivot_longer(-diagnosis, names_to = "feature", values_to = "valor") %>%
+  mutate(feature = gsub("_mean","", feature)) %>%
+  ggplot(aes(x = valor, fill = diagnosis)) +
+  geom_density(alpha = 0.5) +
+  facet_wrap(~feature, scales = "free", ncol = 5) +
+  scale_fill_manual(values = c("M" = "#E84855", "B" = "#2E86AB"),
+                    labels  = c("M" = "Maligno", "B" = "Benigno")) +
+  labs(title = "Distribución de features _mean por diagnóstico",
+       x = NULL, y = "Densidad", fill = "Diagnóstico") +
+  theme_minimal(base_size = 9) +
+  theme(axis.text.x = element_text(size = 7))
+```
+
+---
+
+# Preprocesamiento
+
+```{r preprocesamiento}
+# Separar etiquetas y features numéricas
+etiquetas <- df$diagnosis
+X         <- df %>% select(-diagnosis) %>% as.matrix()
+
+# Escalar (media 0, sd 1) — obligatorio antes de t-SNE y UMAP
+X_scaled <- scale(X)
+
+cat("Dimensiones de la matriz escalada:", dim(X_scaled), "\n")
+cat("Media de columnas (debe ser ~0):", round(mean(colMeans(X_scaled)), 6), "\n")
+cat("SD de columnas (debe ser ~1):   ", round(mean(apply(X_scaled, 2, sd)), 6), "\n")
+```
+
+```{r correlacion_features, fig.cap="Figura 2. Correlación entre las 10 features _mean"}
+cor_mat <- cor(X_scaled[, grep("_mean", colnames(X_scaled))])
+
+# Heatmap de correlación
+cor_df <- as.data.frame(as.table(cor_mat))
+colnames(cor_df) <- c("Var1","Var2","Correlacion")
+cor_df$Var1 <- gsub("_mean","", cor_df$Var1)
+cor_df$Var2 <- gsub("_mean","", cor_df$Var2)
+
+ggplot(cor_df, aes(x = Var1, y = Var2, fill = Correlacion)) +
+  geom_tile() +
+  geom_text(aes(label = round(Correlacion, 1)), size = 2.5) +
+  scale_fill_gradient2(low = "#2E86AB", mid = "white", high = "#E84855",
+                       midpoint = 0, limits = c(-1,1)) +
+  labs(title = "Matriz de Correlación – Features _mean",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 9) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+---
+
+# t-SNE
+
+## Parámetros utilizados
+
+```{r tsne_params}
+# Parámetros clave de t-SNE:
+# - perplexity : número efectivo de vecinos (típico: 5–50)
+# - max_iter   : iteraciones del descenso de gradiente
+# - theta      : velocidad vs precisión (0 = exacto, 0.5 = Barnes-Hut)
+# - pca        : reducción previa a 50 dims para eficiencia
+# - check_duplicates: FALSE porque el dataset puede tener filas muy similares
+
+perp_valores <- c(10, 30, 50)   # probaremos 3 valores de perplejidad
+set.seed(42)
+```
+
+## Ejecución con múltiples perplejidades
+
+```{r tsne_ejecucion}
+resultados_tsne <- lapply(perp_valores, function(perp) {
+  tsne <- Rtsne(
+    X_scaled,
+    dims             = 2,
+    perplexity       = perp,
+    max_iter         = 1000,
+    theta            = 0.5,
+    pca              = TRUE,
+    pca_center       = TRUE,
+    pca_scale        = TRUE,
+    check_duplicates = FALSE,
+    verbose          = FALSE
+  )
+  data.frame(
+    Dim1        = tsne$Y[, 1],
+    Dim2        = tsne$Y[, 2],
+    diagnosis   = etiquetas,
+    perplexity  = paste0("Perplejidad = ", perp)
+  )
+})
+
+df_tsne_all <- bind_rows(resultados_tsne)
+```
+
+```{r tsne_multiples, fig.height=8, fig.cap="Figura 3. t-SNE con distintos valores de perplejidad"}
+ggplot(df_tsne_all, aes(x = Dim1, y = Dim2, color = diagnosis)) +
+  geom_point(alpha = 0.7, size = 1.8) +
+  facet_wrap(~perplexity, scales = "free", ncol = 2) +
+  scale_color_manual(values = c("M" = "#E84855", "B" = "#2E86AB"),
+                     labels  = c("M" = "Maligno", "B" = "Benigno")) +
+  labs(
+    title    = "t-SNE – Breast Cancer Wisconsin",
+    subtitle = "Comparativa de perplejidades 10, 30 y 50",
+    x        = "Dimensión 1",
+    y        = "Dimensión 2",
+    color    = "Diagnóstico"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+```
+
+## Resultado final (perplejidad = 30)
+
+```{r tsne_final, fig.cap="Figura 4. t-SNE final con perplejidad = 30"}
+set.seed(42)
+tsne_final <- Rtsne(
+  X_scaled,
+  dims             = 2,
+  perplexity       = 30,
+  max_iter         = 1000,
+  theta            = 0.5,
+  pca              = TRUE,
+  check_duplicates = FALSE,
+  verbose          = FALSE
+)
+
+df_tsne <- data.frame(
+  Dim1      = tsne_final$Y[, 1],
+  Dim2      = tsne_final$Y[, 2],
+  diagnosis = etiquetas
+)
+
+ggplot(df_tsne, aes(x = Dim1, y = Dim2, color = diagnosis)) +
+  geom_point(alpha = 0.75, size = 2.2) +
+  stat_ellipse(level = 0.90, linewidth = 0.8, linetype = "dashed") +
+  scale_color_manual(values = c("M" = "#E84855", "B" = "#2E86AB"),
+                     labels  = c("M" = "Maligno", "B" = "Benigno")) +
+  labs(
+    title    = "t-SNE – Breast Cancer Wisconsin (perplejidad = 30)",
+    subtitle = "Elipses al 90% de confianza por clase",
+    x        = "Dimensión t-SNE 1",
+    y        = "Dimensión t-SNE 2",
+    color    = "Diagnóstico"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "right")
+```
+
+## Curva de costo (convergencia)
+
+```{r tsne_costo, fig.cap="Figura 5. Convergencia de t-SNE: costo KL por iteración"}
+df_costo <- data.frame(
+  iteracion = seq_along(tsne_final$itercosts),
+  costo     = tsne_final$itercosts
+)
+
+ggplot(df_costo, aes(x = iteracion, y = costo)) +
+  geom_line(color = "#2E86AB", linewidth = 1) +
+  labs(
+    title    = "Convergencia de t-SNE – Divergencia KL",
+    subtitle = "El costo debe estabilizarse al final",
+    x        = "Iteración (×50)",
+    y        = "Costo (KL divergence)"
+  ) +
+  theme_minimal()
+```
+
+## Separabilidad t-SNE
+
+```{r tsne_separabilidad}
+# Distancia media entre centroides de M y B en el espacio t-SNE
+centroide_M <- df_tsne %>% filter(diagnosis == "M") %>% summarise(x = mean(Dim1), y = mean(Dim2))
+centroide_B <- df_tsne %>% filter(diagnosis == "B") %>% summarise(x = mean(Dim1), y = mean(Dim2))
+dist_centroides <- sqrt((centroide_M$x - centroide_B$x)^2 +
+                        (centroide_M$y - centroide_B$y)^2)
+
+sep_tsne <- data.frame(
+  Métrica = c("Centroide Maligno (Dim1, Dim2)",
+              "Centroide Benigno (Dim1, Dim2)",
+              "Distancia entre centroides"),
+  Valor   = c(
+    paste0("(", round(centroide_M$x,2), ", ", round(centroide_M$y,2), ")"),
+    paste0("(", round(centroide_B$x,2), ", ", round(centroide_B$y,2), ")"),
+    round(dist_centroides, 2)
+  )
+)
+
+kable(sep_tsne, caption = "Tabla 2. Separabilidad de clases en el espacio t-SNE") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"), full_width = FALSE)
+```
+
+---
+
+# UMAP
+
+## Parámetros utilizados
+
+```{r umap_params}
+# Parámetros clave de UMAP:
+# - n_neighbors : balance entre estructura local y global (típico: 5–50)
+# - min_dist    : compacidad de los clusters (0.0–1.0)
+# - n_components: dimensiones del embedding (2 para visualización)
+# - metric      : distancia usada en el espacio original
+
+# Probaremos combinaciones de n_neighbors y min_dist
+configs <- list(
+  list(n_neighbors = 5,  min_dist = 0.1,  label = "n_neighbors=5,  min_dist=0.1"),
+  list(n_neighbors = 15, min_dist = 0.1,  label = "n_neighbors=15, min_dist=0.1"),
+  list(n_neighbors = 30, min_dist = 0.1,  label = "n_neighbors=30, min_dist=0.1"),
+  list(n_neighbors = 15, min_dist = 0.5,  label = "n_neighbors=15, min_dist=0.5")
+)
+```
+
+## Ejecución con múltiples configuraciones
+
+```{r umap_ejecucion}
+set.seed(42)
+
+resultados_umap <- lapply(configs, function(cfg) {
+  config_umap <- umap.defaults
+  config_umap$n_neighbors   <- cfg$n_neighbors
+  config_umap$min_dist      <- cfg$min_dist
+  config_umap$n_components  <- 2
+  config_umap$metric        <- "euclidean"
+  config_umap$random_state  <- 42
+
+  res <- umap(X_scaled, config = config_umap)
+
+  data.frame(
+    Dim1      = res$layout[, 1],
+    Dim2      = res$layout[, 2],
+    diagnosis = etiquetas,
+    config    = cfg$label
+  )
+})
+
+df_umap_all <- bind_rows(resultados_umap)
+```
+
+```{r umap_multiples, fig.height=8, fig.cap="Figura 6. UMAP con distintas configuraciones de hiperparámetros"}
+ggplot(df_umap_all, aes(x = Dim1, y = Dim2, color = diagnosis)) +
+  geom_point(alpha = 0.7, size = 1.8) +
+  facet_wrap(~config, scales = "free", ncol = 2) +
+  scale_color_manual(values = c("M" = "#E84855", "B" = "#2E86AB"),
+                     labels  = c("M" = "Maligno", "B" = "Benigno")) +
+  labs(
+    title    = "UMAP – Breast Cancer Wisconsin",
+    subtitle = "Efecto de n_neighbors y min_dist en el embedding",
+    x        = "Dimensión 1",
+    y        = "Dimensión 2",
+    color    = "Diagnóstico"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "bottom")
+```
+
+## Resultado final (n_neighbors = 15, min_dist = 0.1)
+
+```{r umap_final, fig.cap="Figura 7. UMAP final con n_neighbors=15, min_dist=0.1"}
+config_final              <- umap.defaults
+config_final$n_neighbors  <- 15
+config_final$min_dist     <- 0.1
+config_final$n_components <- 2
+config_final$metric       <- "euclidean"
+config_final$random_state <- 42
+
+set.seed(42)
+umap_final <- umap(X_scaled, config = config_final)
+
+df_umap <- data.frame(
+  Dim1      = umap_final$layout[, 1],
+  Dim2      = umap_final$layout[, 2],
+  diagnosis = etiquetas
+)
+
+ggplot(df_umap, aes(x = Dim1, y = Dim2, color = diagnosis)) +
+  geom_point(alpha = 0.75, size = 2.2) +
+  stat_ellipse(level = 0.90, linewidth = 0.8, linetype = "dashed") +
+  scale_color_manual(values = c("M" = "#E84855", "B" = "#2E86AB"),
+                     labels  = c("M" = "Maligno", "B" = "Benigno")) +
+  labs(
+    title    = "UMAP – Breast Cancer Wisconsin (n_neighbors=15, min_dist=0.1)",
+    subtitle = "Elipses al 90% de confianza por clase",
+    x        = "Dimensión UMAP 1",
+    y        = "Dimensión UMAP 2",
+    color    = "Diagnóstico"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "right")
+```
+
+## Separabilidad UMAP
+
+```{r umap_separabilidad}
+centroide_M_u <- df_umap %>% filter(diagnosis == "M") %>%
+  summarise(x = mean(Dim1), y = mean(Dim2))
+centroide_B_u <- df_umap %>% filter(diagnosis == "B") %>%
+  summarise(x = mean(Dim1), y = mean(Dim2))
+dist_umap <- sqrt((centroide_M_u$x - centroide_B_u$x)^2 +
+                  (centroide_M_u$y - centroide_B_u$y)^2)
+
+sep_umap <- data.frame(
+  Métrica = c("Centroide Maligno (Dim1, Dim2)",
+              "Centroide Benigno (Dim1, Dim2)",
+              "Distancia entre centroides"),
+  Valor   = c(
+    paste0("(", round(centroide_M_u$x,2), ", ", round(centroide_M_u$y,2), ")"),
+    paste0("(", round(centroide_B_u$x,2), ", ", round(centroide_B_u$y,2), ")"),
+    round(dist_umap, 2)
+  )
+)
+
+kable(sep_umap, caption = "Tabla 3. Separabilidad de clases en el espacio UMAP") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"), full_width = FALSE)
+```
+
+---
+
+# Comparación t-SNE vs UMAP
+
+## Visualización lado a lado
+
+```{r comparacion_visual, fig.height=5, fig.cap="Figura 8. Comparación directa t-SNE vs UMAP"}
+p_tsne <- ggplot(df_tsne, aes(x = Dim1, y = Dim2, color = diagnosis)) +
+  geom_point(alpha = 0.7, size = 1.8) +
+  stat_ellipse(level = 0.90, linewidth = 0.7, linetype = "dashed") +
+  scale_color_manual(values = c("M" = "#E84855", "B" = "#2E86AB"),
+                     labels = c("M" = "Maligno", "B" = "Benigno")) +
+  labs(title = "t-SNE (perplexity = 30)",
+       x = "Dim 1", y = "Dim 2", color = "Diagnóstico") +
+  theme_minimal(base_size = 10)
+
+p_umap <- ggplot(df_umap, aes(x = Dim1, y = Dim2, color = diagnosis)) +
+  geom_point(alpha = 0.7, size = 1.8) +
+  stat_ellipse(level = 0.90, linewidth = 0.7, linetype = "dashed") +
+  scale_color_manual(values = c("M" = "#E84855", "B" = "#2E86AB"),
+                     labels = c("M" = "Maligno", "B" = "Benigno")) +
+  labs(title = "UMAP (n_neighbors=15, min_dist=0.1)",
+       x = "Dim 1", y = "Dim 2", color = "Diagnóstico") +
+  theme_minimal(base_size = 10)
+
+grid.arrange(p_tsne, p_umap, ncol = 2)
+```
+
+## Tabla comparativa de métricas
+
+```{r tabla_comparacion}
+# Calcular varianza intra-cluster (dispersión de cada clase)
+var_intra <- function(df_emb) {
+  df_emb %>%
+    group_by(diagnosis) %>%
+    summarise(var = var(Dim1) + var(Dim2), .groups = "drop") %>%
+    summarise(mean(var)) %>% pull()
+}
+
+df_comp <- data.frame(
+  Característica = c(
+    "Método",
+    "Tipo de transformación",
+    "Hiperparámetro principal",
+    "Valor usado",
+    "Distancia entre centroides",
+    "Varianza intra-cluster media",
+    "¿Generaliza a nuevos datos?",
+    "Costo computacional (569 obs)"
+  ),
+  t_SNE = c(
+    "t-SNE",
+    "No lineal (KL divergence)",
+    "Perplejidad",
+    "30",
+    round(dist_centroides, 2),
+    round(var_intra(df_tsne), 2),
+    "No",
+    "~segundos"
+  ),
+  UMAP = c(
+    "UMAP",
+    "No lineal (topología difusa)",
+    "n_neighbors / min_dist",
+    "15 / 0.1",
+    round(dist_umap, 2),
+    round(var_intra(df_umap), 2),
+    "Sí",
+    "~segundos"
+  )
+)
+
+kable(df_comp,
+      col.names = c("Característica", "t-SNE", "UMAP"),
+      caption   = "Tabla 4. Comparación directa entre t-SNE y UMAP") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE) %>%
+  column_spec(1, bold = TRUE)
+```
+
+## Densidad de las proyecciones
+
+```{r densidad_proyecciones, fig.cap="Figura 9. Densidad de puntos en cada dimensión por clase"}
+d1 <- bind_rows(
+  df_tsne %>% mutate(metodo = "t-SNE"),
+  df_umap %>% mutate(metodo = "UMAP")
+)
+
+ggplot(d1, aes(x = Dim1, fill = diagnosis)) +
+  geom_density(alpha = 0.5) +
+  facet_wrap(~metodo, scales = "free") +
+  scale_fill_manual(values = c("M" = "#E84855", "B" = "#2E86AB"),
+                    labels  = c("M" = "Maligno", "B" = "Benigno")) +
+  labs(title = "Densidad en Dimensión 1 – t-SNE vs UMAP",
+       x = "Dimensión 1", y = "Densidad", fill = "Diagnóstico") +
+  theme_minimal()
+```
+
+---
+
+# Interpretación de Resultados
+
+## Resumen de hallazgos
+
+```{r resumen_final}
+resumen_final <- data.frame(
+  Aspecto = c(
+    "Separación de clases",
+    "Estructura de clusters",
+    "Efecto de hiperparámetros",
+    "Robustez",
+    "Uso recomendado"
+  ),
+  t_SNE = c(
+    "Alta separación visual M vs B",
+    "Clusters compactos, bien definidos",
+    "Perplejidad cambia forma, no separación",
+    "Estocástico: resultados varían con semilla",
+    "Exploración y visualización"
+  ),
+  UMAP = c(
+    "Alta separación visual M vs B",
+    "Preserva mejor estructura global",
+    "n_neighbors afecta cohesión de grupos",
+    "Más estable entre ejecuciones",
+    "Visualización + preprocesamiento"
+  )
+)
+
+kable(resumen_final,
+      col.names = c("Aspecto", "t-SNE", "UMAP"),
+      caption   = "Tabla 5. Resumen interpretativo de resultados") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE) %>%
+  column_spec(1, bold = TRUE)
+```
+
+## Discusión
+
+Ambos algoritmos logran una **separación clara entre tumores malignos y benignos**
+en el espacio 2D, lo cual confirma que las 30 features del dataset contienen
+estructura discriminativa suficiente para distinguir las dos clases.
+
+**t-SNE** produce clusters muy compactos y bien separados, especialmente con
+perplejidad = 30. Sin embargo, las distancias entre clusters no son directamente
+interpretables, y la ausencia de función de proyección impide aplicarlo a nuevas
+muestras. La curva de convergencia muestra que 1000 iteraciones son suficientes
+para este dataset.
+
+**UMAP** produce una separación igualmente clara, con la ventaja adicional de
+preservar mejor la estructura topológica global (la forma general de la nube de
+puntos). Con `n_neighbors = 5` los grupos se fragmentan excesivamente (estructura
+hiper-local), mientras que valores mayores (30+) producen una proyección más
+suave. El parámetro `min_dist` controla qué tan compactos son los clusters
+dentro de cada clase.
+
+**Ambos métodos coinciden** en que el grupo de tumores malignos presenta mayor
+dispersión interna que el grupo benigno, lo cual sugiere mayor heterogeneidad
+molecular en los tumores malignos — un hallazgo consistente con la literatura
+clínica sobre heterogeneidad tumoral.
+
+---
+
+*Fin del análisis t-SNE y UMAP – Tarea 2, CC3074 Minería de Datos*
